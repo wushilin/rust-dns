@@ -259,13 +259,18 @@ rdns login https://dns.example.com -u alice     # asks for the password (and MFA
 rdns dns add www.example.com A 192.0.2.10 --ttl 300
 rdns dns add example.com MX 10 mail.example.com.
 rdns dns set www.example.com A 192.0.2.20       # replace, in one transaction
+rdns dns set www.example.com A 192.0.2.20 192.0.2.21   # several addresses
 rdns dns ls example.com
-rdns dns rm www.example.com A
+rdns dns rm www.example.com A 192.0.2.21       # one record
+rdns dns rm www.example.com A                  # every A record there
 rdns zone add example.org --ns ns1.example.org. --email hostmaster@example.org
 rdns zone grant example.org bob --role viewer
 rdns user add bob --password 'correct-horse-battery'
 rdns user rm bob
 ```
+
+A Claude Code skill for `rdns` is in [skills/rdns](skills/rdns/SKILL.md)
+(`ln -s "$PWD/skills/rdns" ~/.claude/skills/rdns`).
 
 `rdns --help` and `rdns <command> --help` list the rest; the
 [manual](docs/MANUAL.md#command-line-client-rdns) has the details.

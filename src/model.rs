@@ -1010,7 +1010,7 @@ pub fn resolve_expiry(
 }
 
 /// Distinguishes an absent field (`None`) from an explicit `null` (`Some(None)`).
-fn present_or_null<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
+pub(crate) fn present_or_null<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
     d: D,
 ) -> Result<Option<Option<T>>, D::Error> {
     Option::<T>::deserialize(d).map(Some)

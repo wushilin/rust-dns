@@ -748,6 +748,66 @@ fn a_fresh_standby_bootstraps_follows_and_resumes() {
     wait_for("the delete on the standby", 10, || {
         !record_names(&s, &sr, "z.test").contains(&"live A 192.0.2.20".to_string())
     });
+    // A record set replaced, and records deleted by name / type / value.
+    ok(
+        api(
+            &p,
+            &pr,
+            "PUT",
+            "/zones/z.test/rrsets/multi/A",
+            Some(json!({ "values": ["192.0.2.51", "192.0.2.52"] })),
+        ),
+        "rrset create",
+    );
+    ok(
+        api(
+            &p,
+            &pr,
+            "PUT",
+            "/zones/z.test/rrsets/multi/A",
+            Some(json!({ "values": ["192.0.2.52", "192.0.2.53"], "ttl": 90 })),
+        ),
+        "rrset replace",
+    );
+    ok(
+        api(
+            &p,
+            &pr,
+            "DELETE",
+            "/zones/z.test/records?name=multi&type=A&value=192.0.2.53",
+            None,
+        ),
+        "delete by tuple",
+    );
+    wait_for("the replaced set on the standby", 10, || {
+        let r = record_names(&s, &sr, "z.test");
+        r.contains(&"multi A 192.0.2.52".to_string())
+            && !r
+                .iter()
+                .any(|x| x.starts_with("multi A 192.0.2.5") && x != "multi A 192.0.2.52")
+    });
+    assert_eq!(
+        answers(s.dns, "multi.z.test.", RecordType::A),
+        answers(p.dns, "multi.z.test.", RecordType::A)
+    );
+    let (code, v) = api(
+        &s,
+        &sr,
+        "PUT",
+        "/zones/z.test/rrsets/multi/A",
+        Some(json!({ "values": ["192.0.2.1"] })),
+    );
+    assert_eq!(
+        (code, &v["code"]),
+        (409, &json!("read_only_standby")),
+        "{v}"
+    );
+    let (code, v) = api(&s, &sr, "DELETE", "/zones/z.test/records?name=multi", None);
+    assert_eq!(
+        (code, &v["code"]),
+        (409, &json!("read_only_standby")),
+        "{v}"
+    );
     // The primary's sweeper expires tmp; the standby stops serving it.
     wait_for("tmp expired on both", 20, || {
         answers(p.dns, "tmp.z.test.", RecordType::A).1.is_empty()

@@ -3,6 +3,20 @@
 
 use super::*;
 
+/// What [`Mutator::replace_rrset`] did. The set is now `unchanged` +
+/// `updated` + `added`.
+#[derive(Debug, Clone, Default, Serialize, utoipa::ToSchema)]
+pub struct RrsetOutcome {
+    /// Records of the set that were removed (value not wanted, or expired).
+    pub deleted: Vec<Record>,
+    /// Records added for values that were missing.
+    pub added: Vec<Record>,
+    /// Kept records whose TTL changed.
+    pub updated: Vec<Record>,
+    /// Kept records left as they were.
+    pub unchanged: Vec<Record>,
+}
+
 pub(super) fn normalize_rname(s: &str) -> Result<String, Invalid> {
     // Accept "hostmaster@example.com" as a convenience.
     let s = s.trim();
@@ -516,6 +530,149 @@ impl Mutator {
             let rec = t.record_in(&z, id)?;
             t.delete_record(&z, &rec)?;
             Ok(rec)
+        })
+        .await
+    }
+
+    /// Delete the records at `name` (relative or fully qualified), only of
+    /// type `rtype` when given, only with value `value` when given (needs
+    /// `rtype`; compared after the same normalisation as on create). One
+    /// transaction; NotFound when nothing matched.
+    pub async fn delete_matching(
+        &self,
+        actor: Actor,
+        zone_name: &str,
+        name: &str,
+        rtype: Option<RecordType>,
+        value: Option<&str>,
+    ) -> MResult<Vec<Record>> {
+        let zone_name = zone_name.to_string();
+        let name = name.to_string();
+        let value = value.map(str::to_string);
+        if value.is_some() && rtype.is_none() {
+            return Err(MutationError::Invalid(
+                "type is required when a value is given".into(),
+            ));
+        }
+        self.execute(actor, "delete_records", move |t| {
+            let z = t.require_zone(&normalize_zone_name(&zone_name)?)?;
+            let name = normalize_record_name(&name, &z.name)?;
+            let value = match (rtype, &value) {
+                (Some(rt), Some(v)) => Some(normalize_value(rt, v)?),
+                _ => None,
+            };
+            let matched: Vec<Record> = t
+                .records_named(z.id, &name)?
+                .into_iter()
+                .filter(|r| r.name == name)
+                .filter(|r| rtype.is_none_or(|rt| r.rtype == rt))
+                .filter(|r| value.as_deref().is_none_or(|v| r.value == v))
+                .collect();
+            if matched.is_empty() {
+                return Err(MutationError::NotFound(format!(
+                    "no matching record at '{name}' in zone '{}'",
+                    z.name
+                )));
+            }
+            for r in &matched {
+                t.delete_record(&z, r)?;
+            }
+            Ok(matched)
+        })
+        .await
+    }
+
+    /// Make the records of type `rtype` at `name` exactly `values`, in one
+    /// transaction, changing as little as possible: records whose value is
+    /// kept stay (their id, expiry and, unless `ttl` is given, TTL), the
+    /// others are deleted, missing values are added. Expired records of the
+    /// set are deleted. `ttl`: `None` keeps the kept records' TTLs and gives
+    /// new records the TTL of the existing set (the first live record's),
+    /// or the zone default when there is none; `Some(None)` / `Some(Some(n))`
+    /// set every record of the set to the zone default / `n`.
+    pub async fn replace_rrset(
+        &self,
+        actor: Actor,
+        zone_name: &str,
+        name: &str,
+        rtype: RecordType,
+        values: Vec<String>,
+        ttl: Option<Option<u32>>,
+    ) -> MResult<RrsetOutcome> {
+        if values.is_empty() {
+            return Err(MutationError::Invalid(
+                "give at least one value (delete the records to remove the set)".into(),
+            ));
+        }
+        if values.len() > 1000 {
+            return Err(MutationError::Invalid(
+                "at most 1000 values in one record set".into(),
+            ));
+        }
+        let zone_name = zone_name.to_string();
+        let name = name.to_string();
+        self.execute(actor, "replace_rrset", move |t| {
+            let z = t.require_zone(&normalize_zone_name(&zone_name)?)?;
+            let name = normalize_record_name(&name, &z.name)?;
+            let mut wanted: Vec<String> = Vec::with_capacity(values.len());
+            for v in &values {
+                let v = normalize_value(rtype, v)?;
+                if !wanted.contains(&v) {
+                    wanted.push(v);
+                }
+            }
+            let now = now_rfc3339();
+            let set: Vec<Record> = t
+                .records_named(z.id, &name)?
+                .into_iter()
+                .filter(|r| r.name == name && r.rtype == rtype)
+                .collect();
+            let inherited_ttl = set
+                .iter()
+                .find(|r| !r.is_expired_at(&now))
+                .map(|r| r.ttl)
+                .unwrap_or(None);
+            let mut out = RrsetOutcome::default();
+            // Deletes first, so the adds are checked against what remains.
+            let mut kept = Vec::new();
+            for r in set {
+                if !r.is_expired_at(&now) && wanted.contains(&r.value) {
+                    kept.push(r);
+                } else {
+                    t.delete_record(&z, &r)?;
+                    out.deleted.push(r);
+                }
+            }
+            for r in kept {
+                match ttl {
+                    Some(new_ttl) if new_ttl != r.ttl => {
+                        let after = t.update_record(
+                            &z,
+                            &r,
+                            &name,
+                            rtype,
+                            &r.value,
+                            new_ttl,
+                            r.expires_at.clone(),
+                        )?;
+                        out.updated.push(after);
+                    }
+                    _ => out.unchanged.push(r),
+                }
+            }
+            let new_ttl = ttl.unwrap_or(inherited_ttl);
+            for v in &wanted {
+                let present = out
+                    .updated
+                    .iter()
+                    .chain(&out.unchanged)
+                    .any(|r| &r.value == v);
+                if !present {
+                    out.added
+                        .push(t.create_record(&z, &name, rtype, v, new_ttl, None)?);
+                }
+            }
+            Ok(out)
         })
         .await
     }

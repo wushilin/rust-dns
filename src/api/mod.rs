@@ -391,7 +391,12 @@ fn api_router() -> OpenApiRouter<Arc<AppState>> {
             routes::update_zone,
             routes::delete_zone
         ))
-        .routes(routes!(routes::list_records, routes::create_record))
+        .routes(routes!(
+            routes::list_records,
+            routes::create_record,
+            routes::delete_records
+        ))
+        .routes(routes!(routes::replace_rrset))
         .routes(routes!(routes::update_record, routes::delete_record))
         .routes(routes!(routes::search))
         .routes(routes!(routes::rename_zone))

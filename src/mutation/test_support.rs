@@ -160,7 +160,48 @@ pub(crate) async fn random_dns_op(
             }
             _ => Ok(()),
         },
-        70..=79 => match s
+        // Delete by name (and type, and value), as `DELETE .../records?...`.
+        76..=77 => {
+            let name = pick(rng);
+            let (t, v) = match rng.random_range(0..3) {
+                0 => (None, None),
+                1 => (Some(RecordType::A), None),
+                _ => (
+                    Some(RecordType::A),
+                    Some(format!("10.0.0.{}", rng.random_range(1..6))),
+                ),
+            };
+            m.delete_matching(actor(), z, name, t, v.as_deref())
+                .await
+                .map(|_| ())
+        }
+        // Replace a record set, as `PUT .../rrsets/{name}/{type}`.
+        78..=79 => {
+            let name = pick(rng);
+            let (t, pool): (RecordType, &[&str]) = if rng.random_bool(0.7) {
+                (
+                    RecordType::A,
+                    &["10.0.0.1", "10.0.0.2", "10.0.0.3", "10.0.0.4"],
+                )
+            } else {
+                (
+                    RecordType::AAAA,
+                    &["2001:db8::1", "2001:db8::2", "2001:db8::3"],
+                )
+            };
+            let values = (0..rng.random_range(1..4))
+                .map(|_| pool[rng.random_range(0..pool.len())].to_string())
+                .collect();
+            let ttl = match rng.random_range(0..4) {
+                0 => Some(None),
+                1 => Some(Some(rng.random_range(10..900))),
+                _ => None,
+            };
+            m.replace_rrset(actor(), z, name, t, values, ttl)
+                .await
+                .map(|_| ())
+        }
+        70..=75 => match s
             .get_zone(z)
             .unwrap()
             .map(|zz| s.list_records(zz.id).unwrap())

@@ -1042,6 +1042,167 @@
             "$ref": "#/components/responses/ConflictOrReadOnly"
           }
         }
+      },
+      "delete": {
+        "tags": [
+          "Records"
+        ],
+        "summary": "Delete records by name, type and value",
+        "description": "Deletes, in one transaction, every record at `name`, only those of `type` when given, and only the one with `value` when given (`value` needs `type`). Matches exactly: no substrings or patterns. 404 when nothing matched. Needs the editor role.",
+        "operationId": "delete_records",
+        "parameters": [
+          {
+            "name": "zone",
+            "in": "path",
+            "description": "Zone name, e.g. `example.com`.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "example": "example.com"
+          },
+          {
+            "name": "name",
+            "in": "query",
+            "description": "Owner name, relative to the zone (`www`, `@` for the apex) or fully\nqualified (`www.example.com.`).",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "example": "www"
+          },
+          {
+            "name": "type",
+            "in": "query",
+            "description": "Only records of this type.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "example": "A"
+          },
+          {
+            "name": "value",
+            "in": "query",
+            "description": "Only the record with this value (needs `type`); compared after the\nsame normalisation as on create, so `2001:DB8::1` matches `2001:db8::1`.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "example": "192.0.2.10"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The deleted records.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeletedRecords"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/ReadOnly"
+          }
+        }
+      }
+    },
+    "/zones/{zone}/rrsets/{name}/{type}": {
+      "put": {
+        "tags": [
+          "Records"
+        ],
+        "summary": "Replace the records of one name and type",
+        "description": "Makes the records of `type` at `name` exactly `values`, in one transaction: records with a wanted value stay (same id and expiry), the others are deleted, missing values are added. Use it to change a host's address: `PUT /zones/example.com/rrsets/www/A` with `{\"values\": [\"192.0.2.20\"]}`. Records of other types at the name are not touched (a CNAME there makes the add fail, as on create). Needs the editor role.",
+        "operationId": "replace_rrset",
+        "parameters": [
+          {
+            "name": "zone",
+            "in": "path",
+            "description": "Zone name, e.g. `example.com`.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "example": "example.com"
+          },
+          {
+            "name": "name",
+            "in": "path",
+            "description": "Owner name, relative (`www`, `@`) or fully qualified.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "example": "www"
+          },
+          {
+            "name": "type",
+            "in": "path",
+            "description": "Record type, e.g. `A`.",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "example": "A"
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RrsetBody"
+              },
+              "example": {
+                "values": [
+                  "192.0.2.20"
+                ]
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "What changed; the set is now `unchanged` + `updated` + `added`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RrsetOutcome"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/ConflictOrReadOnly"
+          }
+        }
       }
     },
     "/zones/{zone}/records/{id}": {
@@ -5412,6 +5573,21 @@
           "code": "123456"
         }
       },
+      "DeletedRecords": {
+        "type": "object",
+        "description": "The records a delete by name removed.",
+        "required": [
+          "deleted"
+        ],
+        "properties": {
+          "deleted": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Record"
+            }
+          }
+        }
+      },
       "DeletedStatus": {
         "type": "string",
         "description": "Always `deleted`.",
@@ -9327,6 +9503,78 @@
             "format": "int64",
             "description": "Answers replaced by a TC=1 answer since start.",
             "minimum": 0
+          }
+        }
+      },
+      "RrsetBody": {
+        "type": "object",
+        "required": [
+          "values"
+        ],
+        "properties": {
+          "values": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The values the set must have, at least one (duplicates are merged)."
+          },
+          "ttl": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Omitted: kept records keep their TTL, new ones take the set's\ncurrent TTL (zone default when the set is empty). `null`: every\nrecord uses the zone default. A number: every record gets that TTL.",
+            "example": 300,
+            "minimum": 0
+          }
+        },
+        "example": {
+          "ttl": 300,
+          "values": [
+            "192.0.2.20",
+            "192.0.2.21"
+          ]
+        }
+      },
+      "RrsetOutcome": {
+        "type": "object",
+        "description": "What [`Mutator::replace_rrset`] did. The set is now `unchanged` +\n`updated` + `added`.",
+        "required": [
+          "deleted",
+          "added",
+          "updated",
+          "unchanged"
+        ],
+        "properties": {
+          "deleted": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Record"
+            },
+            "description": "Records of the set that were removed (value not wanted, or expired)."
+          },
+          "added": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Record"
+            },
+            "description": "Records added for values that were missing."
+          },
+          "updated": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Record"
+            },
+            "description": "Kept records whose TTL changed."
+          },
+          "unchanged": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Record"
+            },
+            "description": "Kept records left as they were."
           }
         }
       },

@@ -112,6 +112,10 @@ const DEDICATED: &[&str] = &[
     // O5/O6: change who can sign in; exercised in their own flow.
     "admin_enroll_mfa",
     "update_security_settings",
+    // Addressed by owner name and type (path) or by a required query, which
+    // the generic driver cannot fill; exercised in the records flow.
+    "replace_rrset",
+    "delete_records",
 ];
 
 // ---------------------------------------------------------------------------
@@ -1325,6 +1329,72 @@ fn live_api_matches_spec() {
         );
         c.expect("duplicate record", &r, 409);
     }
+
+    // ---- records by name: replace a set (200), delete by tuple (200, 404,
+    // 400: a value needs a type) ------------------------------------------------
+    let rrset = (
+        vec![("name", "rrset".to_string()), ("type", "A".to_string())],
+        request_examples(&c.spec, c.op("/zones/{zone}/rrsets/{name}/{type}", "put")),
+    );
+    for ex in &rrset.1 {
+        let r = c.send_example(
+            Auth::Session(&root),
+            "put",
+            "/zones/{zone}/rrsets/{name}/{type}",
+            &rrset.0,
+            "",
+            ex,
+        );
+        c.expect("replace a record set", &r, 200);
+    }
+    if rrset.1.is_empty() {
+        c.failures
+            .push("PUT /zones/{zone}/rrsets/{name}/{type}: no request example".into());
+    }
+    let r = c.call(
+        Auth::Session(&root),
+        "put",
+        "/zones/{zone}/rrsets/{name}/{type}",
+        &rrset.0,
+        "",
+        Body::Json(&json!({ "values": [] })),
+    );
+    c.expect("an empty record set is refused", &r, 400);
+    // The first value the example set (it is in the set now).
+    let value = rrset
+        .1
+        .first()
+        .and_then(|(_, _, v)| v["values"][0].as_str())
+        .unwrap_or("192.0.2.20")
+        .to_string();
+    let q = format!("name=rrset&type=A&value={value}");
+    let r = c.call(
+        Auth::Session(&root),
+        "delete",
+        "/zones/{zone}/records",
+        &[],
+        &q,
+        Body::None,
+    );
+    c.expect("delete one record by name, type and value", &r, 200);
+    let r = c.call(
+        Auth::Session(&root),
+        "delete",
+        "/zones/{zone}/records",
+        &[],
+        &q,
+        Body::None,
+    );
+    c.expect("deleting it again finds nothing", &r, 404);
+    let r = c.call(
+        Auth::Session(&root),
+        "delete",
+        "/zones/{zone}/records",
+        &[],
+        "name=rrset&value=192.0.2.1",
+        Body::None,
+    );
+    c.expect("a value without a type is refused", &r, 400);
 
     // ---- DNSSEC: the PUT example turned signing on; the self-check now
     // succeeds. Turning it off is refused while the parent's DS cannot be
