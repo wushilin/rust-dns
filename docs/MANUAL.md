@@ -316,6 +316,14 @@ Before exposing rust-dns to the internet, note:
   (`name [ttl] type value`), previews the result (nothing is written) and
   applies it as one change; row checkboxes and "Delete selected" delete
   several records at once (`POST /rust-dns/api/zones/{zone}/records/bulk`).
+- **By name, for scripts**: `PUT /rust-dns/api/zones/{zone}/rrsets/{name}/{type}`
+  with `{"values": [...], "ttl": ...}` makes the records of one name and type
+  exactly those values, in one change (records already there are kept,
+  others deleted, missing ones added; without `ttl`, new records take the
+  set's current TTL). `DELETE /rust-dns/api/zones/{zone}/records?name=&type=&value=`
+  deletes the records at a name, of one type, or the one with that value
+  (exact match; 404 when nothing matched). The `rdns` client wraps both as
+  `rdns replace` and `rdns delete`.
 - **Clone and rename** (zone page, administrators): a copy with the same
   settings and records, or a new name for the zone (a signed zone only
   once the parent publishes no DS for it; only while every standby runs a
@@ -1172,7 +1180,7 @@ that start with `-` or contain shell characters.
 |---|---|
 | `rdns dns ls [ZONE\|NAME\|TEXT] [-t TYPE] [-q TEXT]` | a zone's records, one name's, or a search across your zones |
 | `rdns dns add NAME TYPE VALUE... [--ttl N] [--expires 24h]` | add a record (adding it again with `--expires` renews it) |
-| `rdns dns set NAME TYPE VALUE [--ttl N\|default]` | replace every record of that type at the name with this one, in one transaction; the TTL they shared is kept unless `--ttl` |
+| `rdns dns set NAME TYPE VALUE... [--ttl N\|default]` | make the records of that type at the name exactly this value (A/AAAA: these addresses, one record each), in one transaction (`PUT .../rrsets/{name}/{type}`): records already holding a wanted value are kept, the others deleted; their TTL is kept unless `--ttl`. Against a server without that endpoint it falls back to a bulk edit |
 | `rdns dns set NAME TYPE --ttl N\|default` | change only the TTL |
 | `rdns dns rm NAME [TYPE [VALUE...]] [-y]` | delete one record, a type, or the whole name (asks when more than one matches); `--id N -z ZONE` by id |
 | `rdns dns apply ZONE [FILE] [--dry-run]` | add many `name [ttl] [IN] type value` lines in one transaction |

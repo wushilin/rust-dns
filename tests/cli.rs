@@ -325,12 +325,12 @@ fn cli_manages_records_zones_users_and_tokens() {
         rows(&json(cfg, &["dns", "ls", "www.example.test"]))[0].3,
         None
     );
-    // A bad value changes nothing.
+    // A bad value changes nothing (one transaction on the server).
     assert!(fails(
         cfg,
         &["dns", "set", "www.example.test", "A", "not-an-address"]
     )
-    .contains("nothing was changed"));
+    .contains("not a valid IPv4 address"));
     assert_eq!(
         rows(&json(cfg, &["dns", "ls", "www.example.test"]))[0].2,
         "192.0.2.20"

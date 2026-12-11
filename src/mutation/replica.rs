@@ -478,6 +478,56 @@ mod tests {
         for step in 0..250 {
             let _ = crate::mutation::test_support::random_dns_op(&mut rng, &ps, &pm, step).await;
         }
+        // Record sets replaced (kept, updated, deleted, added) and records
+        // deleted by name / type / value.
+        let a = |v: &str| v.to_string();
+        let out = pm
+            .replace_rrset(
+                actor(),
+                "a.test",
+                "set",
+                RecordType::A,
+                vec![a("192.0.2.1"), a("192.0.2.2")],
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(out.added.len(), 2);
+        let out = pm
+            .replace_rrset(
+                actor(),
+                "a.test",
+                "set",
+                RecordType::A,
+                vec![a("192.0.2.2"), a("192.0.2.3")],
+                Some(Some(77)),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            (out.deleted.len(), out.updated.len(), out.added.len()),
+            (1, 1, 1)
+        );
+        pm.create_record(actor(), "a.test", rec("set", RecordType::TXT, "t"))
+            .await
+            .unwrap();
+        let gone = pm
+            .delete_matching(
+                actor(),
+                "a.test",
+                "set",
+                Some(RecordType::A),
+                Some("192.0.2.3"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(gone.len(), 1);
+        let gone = pm
+            .delete_matching(actor(), "a.test", "set.a.test.", None, None)
+            .await
+            .unwrap();
+        assert_eq!(gone.len(), 2, "the remaining A and the TXT");
+
         // Deleting a user and a zone (cascades), and token use bookkeeping
         // (a per-server column: not a change).
         let alice = ps.get_user_by_name("alice").unwrap().unwrap();

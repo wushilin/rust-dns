@@ -1245,6 +1245,132 @@ pub async fn delete_record(
     ))
 }
 
+/// A record type given in a path or query, case-insensitive.
+fn parse_rtype(t: &str) -> ApiResult<RecordType> {
+    serde_json::from_value(serde_json::Value::String(t.trim().to_ascii_uppercase()))
+        .map_err(|_| ApiError::bad_request(format!("unknown record type '{}'", t.trim())))
+}
+
+#[derive(Deserialize, IntoParams)]
+#[into_params(parameter_in = Query)]
+pub struct DeleteMatchingQuery {
+    /// Owner name, relative to the zone (`www`, `@` for the apex) or fully
+    /// qualified (`www.example.com.`).
+    #[param(example = "www")]
+    pub name: String,
+    /// Only records of this type.
+    #[serde(rename = "type")]
+    #[param(rename = "type", example = "A")]
+    pub rtype: Option<String>,
+    /// Only the record with this value (needs `type`); compared after the
+    /// same normalisation as on create, so `2001:DB8::1` matches `2001:db8::1`.
+    #[param(example = "192.0.2.10")]
+    pub value: Option<String>,
+}
+
+/// The records a delete by name removed.
+#[derive(serde::Serialize, ToSchema)]
+pub struct DeletedRecords {
+    pub deleted: Vec<Record>,
+}
+
+#[utoipa::path(
+    delete,
+    path = "/zones/{zone}/records",
+    tag = "Records",
+    operation_id = "delete_records",
+    summary = "Delete records by name, type and value",
+    description = "Deletes, in one transaction, every record at `name`, only those of `type` when given, and only the one with `value` when given (`value` needs `type`). Matches exactly: no substrings or patterns. 404 when nothing matched. Needs the editor role.",
+    params(ZonePath, DeleteMatchingQuery),
+    responses(
+        (status = 200, description = "The deleted records.", body = DeletedRecords),
+        (status = 400, response = BadRequest),
+        (status = 401, response = Unauthorized),
+        (status = 403, response = Forbidden),
+        (status = 404, response = NotFound),
+    ),
+)]
+pub async fn delete_records(
+    State(s): St,
+    caller: Caller,
+    Path(ZonePath { zone }): Path<ZonePath>,
+    Query(q): Query<DeleteMatchingQuery>,
+) -> ApiResult<Json<DeletedRecords>> {
+    let (z, _) = s.require_zone(&caller, &zone, ZonePerm::EditRecords)?;
+    let rtype = q
+        .rtype
+        .as_deref()
+        .filter(|t| !t.trim().is_empty())
+        .map(parse_rtype)
+        .transpose()?;
+    let deleted = s
+        .mutator
+        .delete_matching(caller.actor(), &z.name, &q.name, rtype, q.value.as_deref())
+        .await?;
+    Ok(Json(DeletedRecords { deleted }))
+}
+
+#[derive(Deserialize, IntoParams)]
+#[into_params(parameter_in = Path)]
+pub struct RrsetPath {
+    /// Zone name, e.g. `example.com`.
+    #[param(example = "example.com")]
+    pub zone: String,
+    /// Owner name, relative (`www`, `@`) or fully qualified.
+    #[param(example = "www")]
+    pub name: String,
+    /// Record type, e.g. `A`.
+    #[serde(rename = "type")]
+    #[param(rename = "type", example = "A")]
+    pub rtype: String,
+}
+
+#[derive(Deserialize, ToSchema)]
+#[schema(example = json!({ "values": ["192.0.2.20", "192.0.2.21"], "ttl": 300 }))]
+pub struct RrsetBody {
+    /// The values the set must have, at least one (duplicates are merged).
+    pub values: Vec<String>,
+    /// Omitted: kept records keep their TTL, new ones take the set's
+    /// current TTL (zone default when the set is empty). `null`: every
+    /// record uses the zone default. A number: every record gets that TTL.
+    #[serde(default, deserialize_with = "crate::model::present_or_null")]
+    #[schema(value_type = Option<u32>, example = 300)]
+    pub ttl: Option<Option<u32>>,
+}
+
+#[utoipa::path(
+    put,
+    path = "/zones/{zone}/rrsets/{name}/{type}",
+    tag = "Records",
+    operation_id = "replace_rrset",
+    summary = "Replace the records of one name and type",
+    description = "Makes the records of `type` at `name` exactly `values`, in one transaction: records with a wanted value stay (same id and expiry), the others are deleted, missing values are added. Use it to change a host's address: `PUT /zones/example.com/rrsets/www/A` with `{\"values\": [\"192.0.2.20\"]}`. Records of other types at the name are not touched (a CNAME there makes the add fail, as on create). Needs the editor role.",
+    params(RrsetPath),
+    request_body(content = RrsetBody, example = json!({ "values": ["192.0.2.20"] })),
+    responses(
+        (status = 200, description = "What changed; the set is now `unchanged` + `updated` + `added`.", body = crate::mutation::RrsetOutcome),
+        (status = 400, response = BadRequest),
+        (status = 401, response = Unauthorized),
+        (status = 403, response = Forbidden),
+        (status = 404, response = NotFound),
+        (status = 409, response = Conflict),
+    ),
+)]
+pub async fn replace_rrset(
+    State(s): St,
+    caller: Caller,
+    Path(RrsetPath { zone, name, rtype }): Path<RrsetPath>,
+    Json(b): Json<RrsetBody>,
+) -> ApiResult<Json<crate::mutation::RrsetOutcome>> {
+    let (z, _) = s.require_zone(&caller, &zone, ZonePerm::EditRecords)?;
+    let rtype = parse_rtype(&rtype)?;
+    Ok(Json(
+        s.mutator
+            .replace_rrset(caller.actor(), &z.name, &name, rtype, b.values, b.ttl)
+            .await?,
+    ))
+}
+
 // ---- members ---------------------------------------------------------------
 
 #[derive(Deserialize, ToSchema)]

@@ -55,13 +55,19 @@ pub enum Cmd {
         #[arg(short, long)]
         zone: Option<String>,
     },
-    /// Replace every record of a type at a name with one value, in one
-    /// transaction; without a value, only change their TTL.
+    /// Make the records of a type at a name exactly the value(s) given, in
+    /// one transaction; without a value, only change their TTL.
+    ///
+    /// `rdns dns set www.example.com A 192.0.2.20` changes www's address;
+    /// for A and AAAA several addresses make several records
+    /// (`rdns dns set www.example.com A 192.0.2.20 192.0.2.21`). Records
+    /// already holding a wanted value are kept; other types are untouched.
     #[command(visible_alias = "replace")]
     Set {
         name: String,
         rtype: String,
-        /// The new value; leave out to keep the values and change `--ttl`.
+        /// The new value (A/AAAA: one or more addresses); leave out to keep
+        /// the values and change `--ttl`.
         value: Vec<String>,
         /// TTL in seconds, or `default` for the zone's (default: unchanged).
         #[arg(long)]
@@ -312,6 +318,17 @@ fn print_records(rows: &[(ZoneInfo, Value)]) {
         })
         .collect();
     term::table(&header, &table);
+}
+
+/// The server has no such route (one older than the endpoint): axum's own
+/// 404 / 405, with no `{ "error" }` body, unlike the API's 404s.
+fn endpoint_missing(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<crate::api::ApiError>().is_some_and(|a| {
+        matches!(
+            a.status,
+            reqwest::StatusCode::NOT_FOUND | reqwest::StatusCode::METHOD_NOT_ALLOWED
+        ) && a.message == a.status.to_string()
+    })
 }
 
 fn value_arg(v: &[String]) -> String {
@@ -594,8 +611,55 @@ async fn set(
     };
     let zs = zones(ctx).await?;
     let (z, rel) = locate(&zs, &name, zone.as_deref())?;
-    let existing = records_at(ctx, &z.name, &rel, Some(&rtype)).await?;
     let typed = value_arg(&value);
+    // A and AAAA: each word is an address (one record each); other types
+    // take the whole line as one value.
+    let values: Vec<String> = if matches!(rtype.as_str(), "A" | "AAAA") {
+        value
+            .iter()
+            .flat_map(|v| v.split_whitespace())
+            .map(str::to_string)
+            .collect()
+    } else if typed.is_empty() {
+        Vec::new()
+    } else {
+        vec![typed.clone()]
+    };
+
+    if !values.is_empty() {
+        // One server-side transaction (PUT .../rrsets/{name}/{type}).
+        let mut body = json!({ "values": values });
+        if let Some(t) = ttl {
+            body["ttl"] = json!(t);
+        }
+        let path = format!(
+            "/zones/{}/rrsets/{}/{}",
+            seg(&z.name),
+            seg(&rel),
+            seg(&rtype)
+        );
+        match ctx.api.put(&path, &body).await {
+            Ok(v) => {
+                ctx.show(&v, || {
+                    for (verb, key) in [
+                        ("Deleted", "deleted"),
+                        ("Added", "added"),
+                        ("Updated", "updated"),
+                        ("Kept", "unchanged"),
+                    ] {
+                        for r in v[key].as_array().into_iter().flatten() {
+                            println!("{verb} {}", line(&z, r));
+                        }
+                    }
+                });
+                return Ok(());
+            }
+            Err(e) if !endpoint_missing(&e) => return Err(e),
+            // A server older than the rrset endpoint: the bulk edit below.
+            Err(_) => {}
+        }
+    }
+    let existing = records_at(ctx, &z.name, &rel, Some(&rtype)).await?;
 
     if typed.is_empty() {
         let Some(ttl) = ttl else {
@@ -633,8 +697,8 @@ async fn set(
             _ => None,
         }
     });
-    if let [only] = existing.as_slice() {
-        if same_value(&typed, only["value"].as_str().unwrap_or("")) {
+    if let ([only], [one]) = (existing.as_slice(), values.as_slice()) {
+        if same_value(one, only["value"].as_str().unwrap_or("")) {
             let id = only["id"].as_i64().unwrap_or_default();
             let v = if only["ttl"].as_u64().map(|t| t as u32) != ttl {
                 ctx.api
@@ -651,10 +715,14 @@ async fn set(
         }
     }
     let ids: Vec<i64> = existing.iter().filter_map(|r| r["id"].as_i64()).collect();
-    let add = match ttl {
-        Some(t) => format!("{rel} {t} {rtype} {typed}"),
-        None => format!("{rel} {rtype} {typed}"),
-    };
+    let add = values
+        .iter()
+        .map(|v| match ttl {
+            Some(t) => format!("{rel} {t} {rtype} {v}"),
+            None => format!("{rel} {rtype} {v}"),
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
     let v = bulk(ctx, &z.name, &ids, &add, false).await?;
     ctx.show(&v, || {
         for r in v["added"].as_array().into_iter().flatten() {

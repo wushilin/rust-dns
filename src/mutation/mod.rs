@@ -44,6 +44,7 @@ pub use import_export::{
     export_zone, parse_hosts, ExportDoc, ExportRecord, ExportZone, HostsRecord, HostsSkip,
     ImportMode, ImportSummary,
 };
+pub use ops::RrsetOutcome;
 #[allow(unused_imports)]
 pub use tx::{Change, DnsChange, DnsEvent, SecretChange, Tx, CLASS_ACCOUNT, CLASS_DNS};
 

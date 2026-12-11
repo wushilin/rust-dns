@@ -522,6 +522,7 @@ async fn read_only_standby_refuses_every_mutating_operation() {
                 .replace("{zone}", "a.test")
                 .replace("{username}", "bob")
                 .replace("{name}", "k1.")
+                .replace("{type}", "A")
                 .replace("{id}", "1");
             assert!(
                 !concrete.contains('{'),
@@ -2119,6 +2120,219 @@ async fn bulk_record_edit_is_one_transaction() {
             "/zones/b.test/records/bulk",
             Some(&vc),
             Some(body(true, good)),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+}
+
+/// Delete by name / type / value matches exactly, and replacing a record set
+/// changes only what differs, in one transaction with one serial bump.
+#[tokio::test]
+async fn records_are_deleted_by_tuple_and_rrsets_replaced() {
+    use serde_json::json;
+    let h = Harness::new();
+    let root_c = root_session(&h).await;
+    let r = h
+        .call(
+            "POST",
+            "/zones",
+            Some(&root_c),
+            Some(json!({ "name": "c.test" })),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::CREATED);
+    for (n, t, v) in [
+        ("www", "A", "192.0.2.1"),
+        ("www", "A", "192.0.2.10"),
+        ("www", "AAAA", "2001:db8::1"),
+        ("www", "TXT", "keep"),
+        ("www2", "A", "192.0.2.1"),
+    ] {
+        let r = h
+            .call(
+                "POST",
+                "/zones/c.test/records",
+                Some(&root_c),
+                Some(json!({ "name": n, "type": t, "value": v, "ttl": 120 })),
+            )
+            .await;
+        assert_eq!(r.status, StatusCode::CREATED, "{}", r.json);
+    }
+    let records = || async {
+        let mut v: Vec<String> = h
+            .call("GET", "/zones/c.test/records", Some(&root_c), None)
+            .await
+            .json["records"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|r| r["type"] != "NS" && r["type"] != "SOA")
+            .map(|r| {
+                format!(
+                    "{} {} {} {}",
+                    r["name"].as_str().unwrap(),
+                    r["type"].as_str().unwrap(),
+                    r["value"].as_str().unwrap(),
+                    r["ttl"]
+                )
+            })
+            .collect();
+        v.sort();
+        v
+    };
+    let serial = || async {
+        h.call("GET", "/zones/c.test", Some(&root_c), None)
+            .await
+            .json["serial"]
+            .as_i64()
+            .unwrap()
+    };
+
+    // Exact match: 192.0.2.1 does not match 192.0.2.10, www not www2.
+    let r = h
+        .call(
+            "DELETE",
+            "/zones/c.test/records?name=www&type=a&value=192.0.2.1",
+            Some(&root_c),
+            None,
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    assert_eq!(r.json["deleted"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        records().await,
+        vec![
+            "www A 192.0.2.10 120",
+            "www AAAA 2001:db8::1 120",
+            "www TXT keep 120",
+            "www2 A 192.0.2.1 120",
+        ]
+    );
+    // Gone now: 404. A value without a type: 400. Unknown type: 400.
+    for (q, want) in [
+        ("name=www&type=A&value=192.0.2.1", StatusCode::NOT_FOUND),
+        ("name=www&value=192.0.2.10", StatusCode::BAD_REQUEST),
+        ("name=www&type=BOGUS", StatusCode::BAD_REQUEST),
+        ("name=nothere", StatusCode::NOT_FOUND),
+    ] {
+        let r = h
+            .call(
+                "DELETE",
+                &format!("/zones/c.test/records?{q}"),
+                Some(&root_c),
+                None,
+            )
+            .await;
+        assert_eq!(r.status, want, "{q}: {}", r.json);
+    }
+    // Normalised value, fully qualified name.
+    let r = h
+        .call(
+            "DELETE",
+            "/zones/c.test/records?name=www.c.test.&type=AAAA&value=2001:DB8:0::1",
+            Some(&root_c),
+            None,
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+
+    // Replace the A set: one kept, one added; TXT untouched; TTL inherited.
+    let s0 = serial().await;
+    let r = h
+        .call(
+            "PUT",
+            "/zones/c.test/rrsets/www/A",
+            Some(&root_c),
+            Some(json!({ "values": ["192.0.2.10", "192.0.2.20", "192.0.2.20"] })),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    assert_eq!(r.json["unchanged"].as_array().unwrap().len(), 1);
+    assert_eq!(r.json["added"].as_array().unwrap().len(), 1);
+    assert_eq!(r.json["deleted"].as_array().unwrap().len(), 0);
+    assert_eq!(serial().await, s0 + 1);
+    // Change the address: the old one goes, the new one comes, new TTL for all.
+    let r = h
+        .call(
+            "PUT",
+            "/zones/c.test/rrsets/www/a",
+            Some(&root_c),
+            Some(json!({ "values": ["192.0.2.30"], "ttl": 600 })),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    assert_eq!(r.json["deleted"].as_array().unwrap().len(), 2);
+    assert_eq!(serial().await, s0 + 2, "one serial bump per replace");
+    assert_eq!(
+        records().await,
+        vec![
+            "www A 192.0.2.30 600",
+            "www TXT keep 120",
+            "www2 A 192.0.2.1 120",
+        ]
+    );
+    // Refused: empty set, bad value (nothing changes), CNAME beside data.
+    for (path, body, want) in [
+        (
+            "/zones/c.test/rrsets/www/A",
+            json!({ "values": [] }),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            "/zones/c.test/rrsets/www/A",
+            json!({ "values": ["192.0.2.31", "not-an-ip"] }),
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            "/zones/c.test/rrsets/www/CNAME",
+            json!({ "values": ["x.example.com."] }),
+            StatusCode::CONFLICT,
+        ),
+    ] {
+        let r = h.call("PUT", path, Some(&root_c), Some(body)).await;
+        assert_eq!(r.status, want, "{path}: {}", r.json);
+    }
+    assert_eq!(
+        records().await,
+        vec![
+            "www A 192.0.2.30 600",
+            "www TXT keep 120",
+            "www2 A 192.0.2.1 120",
+        ],
+        "failed replaces changed nothing"
+    );
+    // A new set at a new name.
+    let r = h
+        .call(
+            "PUT",
+            "/zones/c.test/rrsets/new.c.test./AAAA",
+            Some(&root_c),
+            Some(json!({ "values": ["2001:db8::5"] })),
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.json);
+    assert_eq!(r.json["added"][0]["name"], "new");
+
+    // A viewer can do neither.
+    h.user("vic", "vic-password-1", None);
+    h.call(
+        "PUT",
+        "/zones/c.test/members/vic",
+        Some(&root_c),
+        Some(json!({ "role": "viewer" })),
+    )
+    .await;
+    let vc = h.login("vic", "vic-password-1").await.cookie.unwrap();
+    let r = h
+        .call("DELETE", "/zones/c.test/records?name=www", Some(&vc), None)
+        .await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+    let r = h
+        .call(
+            "PUT",
+            "/zones/c.test/rrsets/www/A",
+            Some(&vc),
+            Some(json!({ "values": ["192.0.2.1"] })),
         )
         .await;
     assert_eq!(r.status, StatusCode::FORBIDDEN);
